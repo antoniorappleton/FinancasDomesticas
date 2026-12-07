@@ -5,7 +5,15 @@ import { exportImportTemplate, getXLSX } from "./export-template.js";
 import { validateImportFile, validateImportContent, validatePdfPageCount } from "../lib/import-validation.js";
 import { saveTheme as saveGlobalTheme, loadTheme, DEFAULT_THEME, applyTheme } from "../lib/theme.js";
 import { NotificationManager } from "../lib/notifications.js";
-import { Toast } from "../lib/ui.js";
+import { Toast, Modal } from "../lib/ui.js";
+import {
+  buildLearnedIndex,
+  findLearnedCategory,
+  matchCategoryByName,
+  categoryPath,
+  findDuplicateMatches,
+  dateWindow,
+} from "../lib/import-matching.js";
 import { money, ymd, pad2, sum, loadScript, ensureChartStack, getJsPDF, toDataURL, palette } from "../lib/helpers.js";
 import { validators } from "../lib/validators.js";
 import { calculateHealthMetrics, getHealthStatus } from "../lib/healthMetrics.js";
@@ -221,13 +229,37 @@ export async function init({ sb, outlet } = {}) {
 
   function findLeafByNameIncludes(kind, needle) {
     const n = norm(needle);
+    if (!n) return null;
     const pool =
       kind === "expense"
         ? leafCatsExpense
         : kind === "income"
           ? leafCatsIncome
           : leafCatsSavings;
-    return pool.find((c) => norm(c.name).includes(n)) || null;
+    // Preferência: nome igual > nome com essa palavra inteira > contém.
+    // Evita que "NOS" apanhe uma categoria qualquer que contenha "nos".
+    const wordRe = new RegExp(`(^| )${n}( |$)`);
+    return (
+      pool.find((c) => norm(c.name) === n) ||
+      pool.find((c) => wordRe.test(norm(c.name))) ||
+      (n.length >= 4 ? pool.find((c) => norm(c.name).includes(n)) : null) ||
+      null
+    );
+  }
+
+  // Categoria-mãe (pai) cujo nome corresponde a `needle` — usada quando o
+  // utilizador não tem a sub-categoria sugerida, mas tem a categoria-mãe.
+  function findParentByName(kind, needle) {
+    const n = norm(needle);
+    if (!n) return null;
+    const parents = importCategories.filter(
+      (c) => c.kind === kind && isParentCategory(c.id),
+    );
+    return (
+      parents.find((c) => norm(c.name) === n) ||
+      (n.length >= 4 ? parents.find((c) => norm(c.name).includes(n)) : null) ||
+      null
+    );
   }
 
   function findLeafExact(kind, exactName) {
@@ -250,6 +282,14 @@ export async function init({ sb, outlet } = {}) {
     for (const name of candidateNames) {
       const cat = findLeafByNameIncludes(kind, name);
       if (cat) return cat;
+    }
+    // Nenhuma sub-categoria: tenta uma categoria-mãe com um desses nomes
+    // (ex.: o utilizador tem "Alimentação" com filhos próprios, mas nenhum
+    // chamado "Supermercado"). Fica na categoria-mãe ("Geral"), marcada para
+    // rever — suggestCategory() baixa a confiança de sugestões em mães.
+    for (const name of candidateNames) {
+      const parent = findParentByName(kind, name);
+      if (parent) return parent;
     }
     return null;
   }
@@ -359,11 +399,17 @@ export async function init({ sb, outlet } = {}) {
 
     // --- Combustível (marcas + termos genéricos de estação de serviço) ---
     if (
+      !/galp (energia|power)/.test(d) && // fatura de luz/gás da Galp, não combustível
       /(galp|\bbp\b|repsol|cepsa|prio\b|\bq8\b|petrogal|combust|gasolina|gasoleo|\bdiesel\b|est servico|estacao de servico|\bposto\b)/.test(
         d,
       )
     ) {
-      const cat = findLeafByNameIncludes("expense", "Combustível");
+      const cat = findLeafFirstMatch("expense", [
+        "Combustível",
+        "Automóvel",
+        "Carro",
+        "Transportes",
+      ]);
       return cat
         ? { id: cat.id, confidence: 0.85 }
         : { id: null, confidence: 0.2 };
@@ -380,7 +426,12 @@ export async function init({ sb, outlet } = {}) {
         : { id: null, confidence: 0.2 };
     }
     if (/\bemel\b/.test(d)) {
-      const cat = findLeafByNameIncludes("expense", "EMEL");
+      const cat = findLeafFirstMatch("expense", [
+        "EMEL",
+        "Via Verde/Estacionamentos/Portagens",
+        "Estacionamento",
+        "Transportes",
+      ]);
       return cat
         ? { id: cat.id, confidence: 0.9 }
         : { id: null, confidence: 0.2 };
@@ -570,27 +621,45 @@ export async function init({ sb, outlet } = {}) {
         : { id: null, confidence: 0.2 };
     }
     if (/(restaurant|\bcafe\b|\bbar\b|pizzaria|\bpizza\b|\bsushi\b|marisqueira|\btasca\b|churrasqueira|gelataria|snack ?bar|padaria|pastelaria|confeitaria|doceria|\bdoces?\b|uber ?eats|\bglovo\b|bolt food|\bzomato\b)/.test(d)) {
-      const r = findLeafByNameIncludes("expense", "Restaurantes");
-      if (r) return { id: r.id, confidence: 0.75 };
-      const c = findLeafByNameIncludes("expense", "Cafés/Bar de rua");
-      return c ? { id: c.id, confidence: 0.7 } : { id: null, confidence: 0.2 };
+      // Cafés/pastelarias vão primeiro para "Cafés" se o utilizador a tiver
+      const isCafe = /(\bcafe\b|\bbar\b|snack ?bar|padaria|pastelaria|confeitaria)/.test(d);
+      const cat = findLeafFirstMatch(
+        "expense",
+        isCafe
+          ? ["Cafés/Bar de rua", "Cafés", "Restaurantes", "Restauração", "Alimentação"]
+          : ["Restaurantes", "Restauração", "Cafés/Bar de rua", "Alimentação"],
+      );
+      return cat ? { id: cat.id, confidence: 0.75 } : { id: null, confidence: 0.2 };
     }
-    if (/(nos|vodafone|meo)/.test(d)) {
-      const nos = findLeafByNameIncludes("expense", "NOS");
-      if (nos) return { id: nos.id, confidence: 0.85 };
-      const tel = findLeafByNameIncludes("expense", "Telemóvel");
-      return tel
-        ? { id: tel.id, confidence: 0.7 }
-        : { id: null, confidence: 0.2 };
-    }
-    if (/(edp|gold energy|electric|energia|gas)/.test(d)) {
-      const cat = findLeafByNameIncludes("expense", "Luz + Gás");
+    // Palavras inteiras: sem \b, "nos" apanhava "Santos", "gas" apanhava
+    // "Vegas" e "agua" apanhava "Aguas Livres Hotel" sem ser água.
+    if (/\b(nos|vodafone|meo|digi|uzo|moche|woo)\b/.test(d)) {
+      const cat = findLeafFirstMatch("expense", [
+        "NOS",
+        "Telemóvel",
+        "Internet",
+        "Telecomunicações",
+        "Comunicações",
+      ]);
       return cat
         ? { id: cat.id, confidence: 0.8 }
         : { id: null, confidence: 0.2 };
     }
-    if (/(epal|agua)/.test(d)) {
-      const cat = findLeafByNameIncludes("expense", "Àgua");
+    if (/\b(edp|gold energy|endesa|iberdrola|galp energia|goldenergy|electric\w*|eletricidade|energia|gas natural|\bgas\b)\b/.test(d)) {
+      const cat = findLeafFirstMatch("expense", [
+        "Luz + Gás",
+        "Luz",
+        "Eletricidade",
+        "Energia",
+        "Gás",
+        "Casa",
+      ]);
+      return cat
+        ? { id: cat.id, confidence: 0.8 }
+        : { id: null, confidence: 0.2 };
+    }
+    if (/\b(epal|aguas? de|smas|\bagua\b)/.test(d)) {
+      const cat = findLeafFirstMatch("expense", ["Água", "Àgua", "Casa"]);
       return cat
         ? { id: cat.id, confidence: 0.8 }
         : { id: null, confidence: 0.2 };
@@ -686,92 +755,94 @@ export async function init({ sb, outlet } = {}) {
   // outro layout. Isto fecha o ciclo: quanto mais o utilizador corrige
   // uma importação, melhor fica a seguinte.
 
-  const MERCHANT_KEY_STOPWORDS = new Set([
-    "compra", "pagamento", "pag", "trf", "imed", "transf", "transferencia",
-    "dd", "debito", "direto", "credito", "cartao", "cartão", "mb", "way",
-    "pos", "multibanco", "visa", "mastercard", "p", "de", "da", "do", "das",
-    "dos", "e", "em", "na", "no", "lda", "sa", "unip", "contactless", "pt",
-    "estrang", "com", "bill", "www", "http", "https",
-  ]);
+  // A lógica (assinatura do comerciante, votação com peso para as
+  // classificações recentes, regras de 1 palavra distintiva como "Netflix")
+  // vive em lib/import-matching.js para poder ser testada.
+  let learnedIndex = null;
 
-  // Conjunto de palavras "significativas" de uma descrição: ignora prefixos
-  // de tipo de movimento (que variam de banco para banco — "COMPRA",
-  // "CARTÃO", "POS", etc.) e códigos puramente numéricos, mantendo só o que
-  // identifica o comerciante. Sem posição fixa (não são "as 3 primeiras
-  // palavras"), para aguentar prefixos diferentes consoante o banco.
-  function buildMerchantTokens(description) {
-    const tokens = norm(description)
-      .split(" ")
-      .filter(
-        (t) => t && t.length > 1 && !/^\d+$/.test(t) && !MERCHANT_KEY_STOPWORDS.has(t),
-      );
-    return new Set(tokens);
-  }
-
-  let learnedMerchantRules = null;
-
-  // Lê o histórico de transações já categorizadas (últimos 12 meses) e
-  // guarda, por assinatura de comerciante (conjunto de palavras), a
-  // classificação mais recente que o utilizador aplicou.
   async function loadLearnedMerchantRules() {
-    if (learnedMerchantRules) return learnedMerchantRules;
-    learnedMerchantRules = [];
+    if (learnedIndex) return learnedIndex;
 
     const since = new Date();
-    since.setMonth(since.getMonth() - 12);
+    since.setMonth(since.getMonth() - 18);
     const sinceStr = since.toISOString().slice(0, 10);
 
-    const { data, error } = await sb
-      .from("transactions")
-      .select("description,category_id,expense_nature,date,transaction_types(code)")
-      .not("category_id", "is", null)
-      .gte("date", sinceStr)
-      .order("date", { ascending: true });
+    // Paginado: o PostgREST corta em 1000 linhas por pedido.
+    const rows = [];
+    const PAGE = 1000;
+    for (let from = 0; from < 20000; from += PAGE) {
+      const { data, error } = await sb
+        .from("transactions")
+        .select("description,category_id,expense_nature,date,transaction_types(code)")
+        .not("category_id", "is", null)
+        .gte("date", sinceStr)
+        .order("date", { ascending: true })
+        .range(from, from + PAGE - 1);
+      if (error || !data) break;
+      rows.push(...data);
+      if (data.length < PAGE) break;
+    }
 
-    if (error || !data) return learnedMerchantRules;
-
-    const byKey = new Map();
-    data.forEach((r) => {
-      const tokens = buildMerchantTokens(r.description);
-      // Exige pelo menos 2 palavras significativas — assinaturas de 1 palavra
-      // ("loja", "restaurante"...) são demasiado genéricas para aprender.
-      if (tokens.size < 2) return;
-      const sortedKey = [...tokens].sort().join(" ");
-      // Ordenado por data ascendente: o registo mais recente substitui
-      // sempre o anterior para a mesma assinatura — "ganha" a última correção.
-      byKey.set(sortedKey, {
-        tokens,
+    learnedIndex = buildLearnedIndex(
+      rows.map((r) => ({
+        description: r.description,
         category_id: r.category_id,
         typeCode: r.transaction_types?.code || null,
         expense_nature: r.expense_nature || null,
-      });
-    });
-
-    learnedMerchantRules = [...byKey.values()];
-    return learnedMerchantRules;
+        date: r.date,
+      })),
+    );
+    return learnedIndex;
   }
 
-  // Encontra, por sobreposição de palavras (não por posição), a regra
-  // aprendida que melhor corresponde a esta descrição — robusto a layouts
-  // diferentes consoante o banco do extrato.
-  function findLearnedMatch(description) {
-    const tokens = buildMerchantTokens(description);
-    if (tokens.size < 2 || !learnedMerchantRules?.length) return null;
+  // Tipos de categoria que fazem sentido para o sinal do valor.
+  function kindsForAmount(amount) {
+    return amount > 0 ? ["income", "savings"] : ["expense", "savings"];
+  }
 
-    let best = null;
-    let bestScore = 0;
-    for (const rule of learnedMerchantRules) {
-      let shared = 0;
-      for (const t of tokens) if (rule.tokens.has(t)) shared++;
-      if (shared < 2) continue;
-      const score = shared / Math.min(tokens.size, rule.tokens.size);
-      if (score > bestScore) {
-        bestScore = score;
-        best = rule;
-      }
+  function isParentCategory(id) {
+    return !!id && importCategories.some((c) => c.parent_id === id);
+  }
+
+  // Ordem de reconhecimento de categoria (pai/filho) de um movimento:
+  //   1) o que o utilizador já escolheu antes para o mesmo comerciante
+  //   2) o nome de uma sub-categoria do próprio utilizador na descrição
+  //      (ex.: tem "Uber" dentro de "Transportes")
+  //   3) regras fixas por palavra-chave (marcas conhecidas)
+  //   4) o nome de uma categoria-mãe na descrição, se as regras não
+  //      encontraram nada melhor que "Outros"
+  function suggestCategory(item, validCategoryIds) {
+    const learned = findLearnedCategory(learnedIndex, item.description, item.amount);
+    if (learned && validCategoryIds.has(learned.category_id)) {
+      return {
+        id: learned.category_id,
+        confidence: learned.confidence,
+        forceType: learned.typeCode || undefined,
+        expense_nature: learned.expense_nature || undefined,
+        source: "learned",
+      };
     }
-    // Exige pelo menos 60% de sobreposição com o conjunto mais pequeno dos dois
-    return bestScore >= 0.6 ? best : null;
+
+    const guess = guessCategoryForLine(item.description, item.amount);
+    if (guess.skip) return guess;
+    // Regras que forçam o tipo (PoupeUp → Poupança) ganham sempre ao nome:
+    // são elas que garantem que a transferência atualiza as Metas.
+    if (guess.forceType) return { ...guess, source: "rules" };
+
+    const kinds = kindsForAmount(item.amount);
+    const byName = matchCategoryByName(importCategories, item.description, kinds);
+    if (byName?.isLeaf) {
+      return { id: byName.id, confidence: byName.confidence, source: "name" };
+    }
+
+    // Uma sugestão que aterrou numa categoria-mãe (sem sub-categoria
+    // correspondente) fica sempre para rever.
+    if (isParentCategory(guess.id)) guess.confidence = Math.min(guess.confidence, 0.65);
+
+    if (byName && (!guess.id || guess.confidence < 0.5)) {
+      return { id: byName.id, confidence: byName.confidence, source: "name" };
+    }
+    return { ...guess, source: "rules" };
   }
 
   // Load Categories (Lazy)
@@ -1610,6 +1681,108 @@ export async function init({ sb, outlet } = {}) {
     }
   }
 
+  // === DUPLICADOS JÁ REGISTADOS NA BASE DE DADOS ===
+
+  // Procura, na BD, movimentos já registados com o mesmo valor e data
+  // próxima (±3 dias) e descrição parecida. Cada item duplicado fica com
+  // `_dup` (o registo existente) e `dupAction` (keep | replace | both).
+  async function detectDuplicatesInDb(items) {
+    const win = dateWindow(items, 3);
+    if (!win) return 0;
+
+    const existing = [];
+    const PAGE = 1000;
+    for (let from = 0; from < 20000; from += PAGE) {
+      const { data, error } = await sb
+        .from("transactions")
+        .select("id,date,amount,description,category_id,expense_nature,account_id,transaction_types(code)")
+        .gte("date", win.from)
+        .lte("date", win.to)
+        .order("date", { ascending: true })
+        .range(from, from + PAGE - 1);
+      if (error) {
+        console.warn("Não foi possível verificar duplicados:", error);
+        return 0;
+      }
+      existing.push(...(data || []));
+      if (!data || data.length < PAGE) break;
+    }
+    if (!existing.length) return 0;
+
+    const rows = existing.map((r) => ({ ...r, typeCode: r.transaction_types?.code || null }));
+    const matches = findDuplicateMatches(items, rows);
+    const validCategoryIds = new Set(importCategories.map((c) => c.id));
+
+    items.forEach((item, i) => {
+      const m = matches.get(i);
+      if (!m) {
+        delete item._dup;
+        delete item.dupAction;
+        return;
+      }
+      const ex = m.existing;
+      const dir = ex.typeCode === "INCOME" ? 1 : -1;
+      item._dup = {
+        id: ex.id,
+        level: m.level,
+        date: ex.date,
+        description: ex.description,
+        signedAmount: dir * Math.abs(Number(ex.amount) || 0),
+        categoryPath: categoryPath(catById, ex.category_id),
+      };
+      item.dupAction = "keep";
+      item.selected = false;
+
+      // O utilizador já classificou este movimento: usa essa classificação,
+      // para que "Substituir" não apague a categoria que escolheu.
+      if (!item._isPremium && !item.category_id && ex.category_id && validCategoryIds.has(ex.category_id)) {
+        item.category_id = ex.category_id;
+        item.confidence = 1;
+        item._guessed = true;
+        if (ex.typeCode) item.forceType = ex.typeCode;
+        if (ex.expense_nature) item.expense_nature = ex.expense_nature;
+      }
+    });
+    return matches.size;
+  }
+
+  // Pergunta o que fazer com os duplicados encontrados e aplica a escolha.
+  async function askDuplicateAction(items) {
+    const dups = items.filter((i) => i._dup);
+    if (!dups.length) return;
+    const certain = dups.filter((i) => i._dup.level === "certain").length;
+    const likely = dups.length - certain;
+    const parts = [];
+    if (certain) parts.push(`<b>${certain}</b> ${certain === 1 ? "igual" : "iguais"}`);
+    if (likely) parts.push(`<b>${likely}</b> ${likely === 1 ? "muito parecido" : "muito parecidos"} (mesmo valor, data ou descrição ligeiramente diferente)`);
+
+    const choice = await Modal.choose({
+      title: "Movimentos já registados",
+      message: `Dos ${items.length} movimentos do extrato, ${dups.length === 1 ? "1 já existe" : `${dups.length} já existem`} na base de dados: ${parts.join(" e ")}.<br><br>O que queres fazer?`,
+      options: [
+        { value: "keep", label: "Manter os existentes (não importar estes)", primary: true },
+        { value: "replace", label: "Substituir pelos do extrato" },
+        { value: "review", label: "Decidir um a um" },
+      ],
+    });
+
+    if (choice === "replace") {
+      dups.forEach((i) => {
+        i.dupAction = "replace";
+        i.selected = true;
+      });
+    } else {
+      // "keep", "review" ou fechar o diálogo: por defeito, não duplicar.
+      dups.forEach((i) => {
+        i.dupAction = "keep";
+        i.selected = false;
+      });
+    }
+    if (choice === "review") {
+      Toast.info("Os duplicados estão assinalados a laranja — escolhe em cada um.");
+    }
+  }
+
   // === UI & INTERACTION ===
 
   // Render List
@@ -1649,24 +1822,19 @@ export async function init({ sb, outlet } = {}) {
         item._normalized = true;
       }
 
-      if (!item.category_id) {
-        // 1) Aprendizagem: já classificámos este comerciante antes?
-        const learned = findLearnedMatch(item.description);
-        if (learned && validCategoryIds.has(learned.category_id)) {
-          item.category_id = learned.category_id;
-          item.confidence = 0.97;
-          item._learned = true;
-          if (learned.typeCode) item.forceType = learned.typeCode;
-          if (learned.expense_nature) item.expense_nature = learned.expense_nature;
-        } else {
-          // 2) Fallback: regras fixas por palavra-chave
-          const guess = guessCategoryForLine(item.description, item.amount);
-          if (guess.skip) return; // Skip item entirely
+      // Sugere a categoria só uma vez: se o utilizador escolher depois
+      // "(Sem categoria)", um novo render não volta a sobrepor a escolha.
+      if (!item.category_id && !item._guessed) {
+        const guess = suggestCategory(item, validCategoryIds);
+        if (guess.skip) return; // Skip item entirely
 
-          item.category_id = guess.id;
-          item.confidence = guess.confidence;
-          if (guess.forceType) item.forceType = guess.forceType;
-        }
+        item._guessed = true;
+        item.category_id = guess.id;
+        item.confidence = guess.confidence;
+        item._learned = guess.source === "learned";
+        item._byName = guess.source === "name";
+        if (guess.forceType) item.forceType = guess.forceType;
+        if (guess.expense_nature) item.expense_nature = guess.expense_nature;
       }
 
       // Ensure expense_nature is set (default) if category belongs to expense
@@ -1693,8 +1861,13 @@ export async function init({ sb, outlet } = {}) {
       return;
     }
 
-    if (info)
-      info.textContent = `${parsedItems.length} movimentos encontrados.`;
+    if (info) {
+      const nDup = parsedItems.filter((i) => i._dup).length;
+      const nReplace = parsedItems.filter((i) => i._dup && i.dupAction === "replace").length;
+      info.textContent =
+        `${parsedItems.length} movimentos encontrados.` +
+        (nDup ? ` ${nDup} já registados (${nReplace} a substituir, ${nDup - nReplace} mantidos/ambos).` : "");
+    }
 
     list.innerHTML = parsedItems
       .map((item, idx) => {
@@ -1714,6 +1887,24 @@ export async function init({ sb, outlet } = {}) {
         const learnedBadge = item._learned
           ? `<span style="background:var(--green-100); color:var(--green-700); font-size:10px; padding:2px 6px; border-radius:4px; font-weight:bold; margin-left:4px" title="Categorizado automaticamente porque escolheste esta categoria para o mesmo comerciante numa importação anterior.">Lembrado</span>`
           : ``;
+        const byNameBadge = item._byName
+          ? `<span style="background:var(--green-100); color:var(--green-700); font-size:10px; padding:2px 6px; border-radius:4px; font-weight:bold; margin-left:4px" title="A descrição contém o nome de uma das tuas categorias.">Pelo nome</span>`
+          : ``;
+        const dup = item._dup;
+        const dupBadge = dup
+          ? `<span style="background:var(--orange-100, #ffedd5); color:var(--orange-700, #c2410c); font-size:10px; padding:2px 6px; border-radius:4px; font-weight:bold; margin-left:4px" title="Já existe um movimento igual ou muito parecido na base de dados.">${dup.level === "certain" ? "Duplicado" : "Possível duplicado"}</span>`
+          : ``;
+        const dupHtml = dup
+          ? `<div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center; font-size:12px; background:#fff7ed; border:1px dashed var(--orange-400, #fb923c); border-radius:6px; padding:6px 8px">
+               <span style="flex:1; min-width:180px">Já registado: <b>${escapeHtml(dup.date)}</b> · ${escapeHtml(dup.description || "(sem descrição)")} · <b>${money(dup.signedAmount)}</b>${dup.categoryPath ? ` · <span style="color:var(--muted)">${escapeHtml(dup.categoryPath)}</span>` : ""}</span>
+               <select class="imp-dup" data-idx="${idx}" style="font-size:12px; padding:3px; border-radius:4px; border:1px solid #ddd">
+                 <option value="keep" ${item.dupAction === "keep" ? "selected" : ""}>Manter o existente (não importar)</option>
+                 <option value="replace" ${item.dupAction === "replace" ? "selected" : ""}>Substituir pelo do extrato</option>
+                 <option value="both" ${item.dupAction === "both" ? "selected" : ""}>Importar também (ficam os dois)</option>
+               </select>
+             </div>`
+          : ``;
+        const pathLabel = categoryPath(catById, item.category_id);
 
         // Check if categorized as Savings (Badge Blue)
         let catBadge = "";
@@ -1748,7 +1939,7 @@ export async function init({ sb, outlet } = {}) {
                   <label style="display:flex; align-items:center; gap:8px; font-weight:600; font-size:14px; margin:0">
                      <input type="checkbox" ${item.selected ? "checked" : ""} data-idx="${idx}" class="imp-cb">
                      ${item.date}
-                     ${badge} ${catBadge} ${learnedBadge} ${transferBadge} ${otherAccountBadge}
+                     ${badge} ${dupBadge} ${catBadge} ${learnedBadge} ${byNameBadge} ${transferBadge} ${otherAccountBadge}
                   </label>
                   <div style="display:flex; align-items:center; gap:6px">
                       ${natureHtml}
@@ -1764,6 +1955,8 @@ export async function init({ sb, outlet } = {}) {
                     ${importCatOptions.replace(`value="${item.category_id}"`, `value="${item.category_id}" selected`)}
                  </select>
                </div>
+               ${pathLabel ? `<div style="font-size:11px; color:var(--muted); margin-top:-2px">${escapeHtml(pathLabel)}</div>` : ""}
+               ${dupHtml}
             </div>`;
       })
       .join("");
@@ -1773,11 +1966,28 @@ export async function init({ sb, outlet } = {}) {
       (el) =>
         (el.onchange = (e) => {
           const idx = e.target.dataset.idx;
-          parsedItems[idx].selected = e.target.checked;
+          const item = parsedItems[idx];
+          item.selected = e.target.checked;
+          // Num duplicado, a caixa e a escolha andam juntas: marcar = importar
+          // a substituir o existente (o mais seguro); desmarcar = manter.
+          if (item._dup) {
+            item.dupAction = e.target.checked ? "replace" : "keep";
+            renderReviewList();
+            return;
+          }
           e.target.closest(".card").style.background = e.target.checked
             ? "#fff"
             : "#f0f0f0";
           saveImportDraft();
+        }),
+    );
+    list.querySelectorAll(".imp-dup").forEach(
+      (el) =>
+        (el.onchange = (e) => {
+          const item = parsedItems[e.target.dataset.idx];
+          item.dupAction = e.target.value;
+          item.selected = e.target.value !== "keep";
+          renderReviewList();
         }),
     );
     list
@@ -1801,19 +2011,14 @@ export async function init({ sb, outlet } = {}) {
     list.querySelectorAll(".imp-cat").forEach(
       (el) =>
         (el.onchange = (e) => {
-          const idx = e.target.dataset.idx;
-          parsedItems[idx].category_id = Number(e.target.value);
-          // Optional: Reset nature or re-resolve?
-          // Ideally we just keep the user's manual choice if they made one, or let them set it.
-          // But if they change category to an Ignore/Savings, does it matter?
-          // Since we don't have a "re-guess nature" easily here without context, just update ID is fine.
-        }),
-    );
-    list.querySelectorAll(".imp-cat").forEach(
-      (el) =>
-        (el.onchange = (e) => {
-          parsedItems[e.target.dataset.idx].category_id =
-            e.target.value || null;
+          const it = parsedItems[e.target.dataset.idx];
+          it.category_id = e.target.value || null;
+          // Escolha manual: deixa de precisar de revisão, e o tipo passa a
+          // vir da categoria escolhida (não de uma sugestão anterior).
+          it.confidence = 1;
+          it._learned = false;
+          it._byName = false;
+          if (it.category_id) delete it.forceType;
           // Remove warning style on manual change
           e.target.style.background = "#fff";
 
@@ -1943,7 +2148,18 @@ export async function init({ sb, outlet } = {}) {
         }
       }
 
-      await renderReviewList();
+      if (parsedItems.length) {
+        setImpInfo("A verificar movimentos já registados...");
+        await loadImportCategories();
+        const nDup = await detectDuplicatesInDb(parsedItems);
+        await renderReviewList();
+        if (nDup) {
+          await askDuplicateAction(parsedItems);
+          await renderReviewList();
+        }
+      } else {
+        await renderReviewList();
+      }
 
       // Se sucesso e items > 0, info é atualizado no renderReviewList.
       // Se 0 items, renderReviewList lida com isso (ou parsePDF já deu warning).
@@ -1974,6 +2190,17 @@ export async function init({ sb, outlet } = {}) {
 
       const toImport = parsedItems.filter((i) => i.selected);
       if (!toImport.length) return alert("Nenhuma transação selecionada.");
+
+      const nReplace = toImport.filter((i) => i._dup && i.dupAction === "replace").length;
+      if (nReplace) {
+        const ok = await Modal.confirm({
+          title: "Substituir movimentos",
+          message: `${nReplace === 1 ? "1 movimento já registado vai ser substituído" : `${nReplace} movimentos já registados vão ser substituídos`} pelos dados do extrato (data, valor, descrição, categoria e conta). Continuar?`,
+          confirmText: "Substituir e importar",
+          destruct: true,
+        });
+        if (!ok) return;
+      }
 
       const btn = $("#imp-confirm");
       btn.disabled = true;
@@ -2049,16 +2276,52 @@ export async function init({ sb, outlet } = {}) {
           currency: "EUR",
           expense_nature: expNature,
         };
-      }).filter(p => p && p.amount > 0);
+      });
 
-      if (payload.length === 0) {
+      // Separa os novos (insert) dos duplicados a substituir (update do
+      // registo existente — mantém o id, por isso não parte ligações).
+      const inserts = [];
+      const updates = [];
+      payload.forEach((row, i) => {
+        if (!row || !(row.amount > 0)) return;
+        const item = toImport[i];
+        if (item._dup?.id && item.dupAction === "replace") {
+          // user_id fica como está: num agregado partilhado o registo pode
+          // ser de outro membro.
+          const { user_id, ...fields } = row;
+          updates.push({ id: item._dup.id, fields });
+        } else {
+          inserts.push(row);
+        }
+      });
+
+      if (inserts.length + updates.length === 0) {
         throw new Error("Nenhum movimento válido (valor > 0) para importar.");
       }
 
-      const { error } = await sb.from("transactions").insert(payload);
-      if (error) throw error;
+      if (inserts.length) {
+        const { error } = await sb.from("transactions").insert(inserts);
+        if (error) throw error;
+      }
 
-      alert(`Sucesso! ${payload.length} movimentos importados.`);
+      let replaced = 0;
+      const failed = [];
+      for (const u of updates) {
+        const { error } = await sb.from("transactions").update(u.fields).eq("id", u.id);
+        if (error) failed.push(error.message);
+        else replaced++;
+      }
+
+      // Novas classificações passam a contar já na próxima importação.
+      learnedIndex = null;
+
+      const msg = [`${inserts.length} movimentos importados`];
+      if (replaced) msg.push(`${replaced} substituídos`);
+      if (failed.length) {
+        alert(`${msg.join(", ")}. Falharam ${failed.length} substituições: ${failed[0]}`);
+      } else {
+        alert(`Sucesso! ${msg.join(", ")}.`);
+      }
       parsedItems = [];
       localStorage.removeItem("wb:import:draft");
       $("#imp-review-area").style.display = "none";

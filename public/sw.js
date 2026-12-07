@@ -51,6 +51,7 @@ const APP_SHELL = [
   withBase("/src/lib/categories-crud.js"),
   withBase("/src/lib/validators.js"),
   withBase("/src/lib/import-validation.js"),
+  withBase("/src/lib/import-matching.js"),
   withBase("/src/lib/ai-chat.css"),
   withBase("/src/lib/ai-chat.js"),
   withBase("/src/lib/ui.js"),
