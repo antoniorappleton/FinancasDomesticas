@@ -4774,6 +4774,18 @@ Sê direto, empático mas rigoroso. Usa negrito para destacar valores ou pontos 
     return `rgba(${r},${g},${b},${alpha})`;
   }
 
+  // "#rrggbb" ou "rgb(a)(r,g,b[,a])" → { hex, alpha } para os <input type=color>
+  function cssToHexAlpha(css) {
+    const s = String(css || "").trim();
+    if (/^#[0-9a-f]{6}$/i.test(s)) return { hex: s.toLowerCase(), alpha: 1 };
+    if (/^#[0-9a-f]{3}$/i.test(s))
+      return { hex: "#" + [...s.slice(1)].map((c) => c + c).join("").toLowerCase(), alpha: 1 };
+    const m = s.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([\d.]+)\s*)?\)$/i);
+    if (!m) return null;
+    const hex = "#" + [m[1], m[2], m[3]].map((n) => Number(n).toString(16).padStart(2, "0")).join("");
+    return { hex, alpha: m[4] !== undefined ? Number(m[4]) : 1 };
+  }
+
   // Load params into inputs
   function loadThemeToInputs() {
     try {
@@ -4795,6 +4807,15 @@ Sê direto, empático mas rigoroso. Usa negrito para destacar valores ou pontos 
 
       // Card
       if (inputs.cardBgText) inputs.cardBgText.value = s.card_bg_rgba;
+      const card = cssToHexAlpha(s.card_bg_rgba);
+      if (card && inputs.cardBgColor) inputs.cardBgColor.value = card.hex;
+      if (card && inputs.cardOp) inputs.cardOp.value = card.alpha;
+      const header = cssToHexAlpha(s.header_bg_rgba);
+      if (header && inputs.headerBg) inputs.headerBg.value = header.hex;
+      const fab = cssToHexAlpha(s.fab_bg);
+      if (fab && inputs.fabBg) inputs.fabBg.value = fab.hex;
+      const bg = cssToHexAlpha(s.bg_color);
+      if (bg && inputs.bgColor) inputs.bgColor.value = bg.hex;
       if (inputs.cardBlur) {
         inputs.cardBlur.value = s.card_blur_px || 0;
         $("#thm-blur-val") &&
@@ -4831,8 +4852,13 @@ Sê direto, empático mas rigoroso. Usa negrito para destacar valores ou pontos 
 
     // 3. Card logic
     // We combine the picker (Hex) + opacity slider -> RGBA
-    let card_bg_rgba = inputs.cardBgText?.value;
-    // If empty likely waiting for recalc
+    // (#thm-card-bg-text não existe no HTML: sem este recurso a cor dos
+    // cartões perdia-se ao aplicar.)
+    let card_bg_rgba =
+      inputs.cardBgText?.value ||
+      (inputs.cardBgColor?.value
+        ? hexAlphaToRgba(inputs.cardBgColor.value, inputs.cardOp?.value ?? "1")
+        : DEFAULT_THEME.card_bg_rgba);
 
     // 4. Structure
     // Header & Menu share the same color base usually, with slight opacity diffs?
@@ -4845,7 +4871,7 @@ Sê direto, empático mas rigoroso. Usa negrito para destacar valores ou pontos 
     const fab_bg = inputs.fabBg?.value || "#216354";
 
     const card_blur_px = Number(inputs.cardBlur?.value || 0);
-    const card_border_rgba = "rgba(255,255,255,0.12)"; // Fixed default
+    const card_border_rgba = DEFAULT_THEME.card_border_rgba; // borda neutra visível em fundo claro
 
     return {
       bg_image_url,
@@ -4953,20 +4979,132 @@ Sê direto, empático mas rigoroso. Usa negrito para destacar valores ou pontos 
       fab_bg: "#3f3f42",
       text_main: "#18181b",
       text_secondary: "#6b7280"
+    },
+    // Azul-marinho e branco: estrutura marinho, cartões brancos sobre um
+    // fundo com um toque frio de azul.
+    marinho: {
+      bg_color: "#f3f6fb",
+      bg_blur_px: 0,
+      bg_image_url: "",
+      overlay_color: "rgba(255,255,255,0)",
+      card_bg_rgba: "#ffffff",
+      card_border_rgba: "rgba(11,31,58,0.10)",
+      card_blur_px: 0,
+      header_bg_rgba: "#0b1f3a",
+      menu_bg_rgba: "rgba(11,31,58,0.98)",
+      fab_bg: "#1e4d8c",
+      text_main: "#0b1f3a",
+      text_secondary: "#5b6b82"
+    },
+    // Cinzento e branco: grafite suave, sem cor de destaque saturada.
+    grafite: {
+      bg_color: "#f1f2f4",
+      bg_blur_px: 0,
+      bg_image_url: "",
+      overlay_color: "rgba(255,255,255,0)",
+      card_bg_rgba: "#ffffff",
+      card_border_rgba: "rgba(59,64,72,0.12)",
+      card_blur_px: 0,
+      header_bg_rgba: "#3b4048",
+      menu_bg_rgba: "rgba(59,64,72,0.98)",
+      fab_bg: "#5c6672",
+      text_main: "#1f2328",
+      text_secondary: "#6e7681"
+    },
+    // Preto e branco: contraste máximo, linhas de cartão bem marcadas.
+    monocromo: {
+      bg_color: "#ffffff",
+      bg_blur_px: 0,
+      bg_image_url: "",
+      overlay_color: "rgba(255,255,255,0)",
+      card_bg_rgba: "#ffffff",
+      card_border_rgba: "rgba(0,0,0,0.18)",
+      card_blur_px: 0,
+      header_bg_rgba: "#000000",
+      menu_bg_rgba: "rgba(0,0,0,0.98)",
+      fab_bg: "#000000",
+      text_main: "#000000",
+      text_secondary: "#555555"
+    },
+    // Surpresa 1: marinho de meia-noite com dourado envelhecido sobre marfim.
+    dourado: {
+      bg_color: "#f8f5ee",
+      bg_blur_px: 0,
+      bg_image_url: "",
+      overlay_color: "rgba(255,255,255,0)",
+      card_bg_rgba: "#fffdf8",
+      card_border_rgba: "rgba(140,106,42,0.18)",
+      card_blur_px: 0,
+      header_bg_rgba: "#0a1628",
+      menu_bg_rgba: "rgba(10,22,40,0.98)",
+      fab_bg: "#8c6a2a",
+      text_main: "#0a1628",
+      text_secondary: "#6b6457"
+    },
+    // Surpresa 2: papel quente e tinta, com terracota como destaque.
+    papel: {
+      bg_color: "#f4efe6",
+      bg_blur_px: 0,
+      bg_image_url: "",
+      overlay_color: "rgba(255,255,255,0)",
+      card_bg_rgba: "#fffcf6",
+      card_border_rgba: "rgba(36,41,43,0.12)",
+      card_blur_px: 0,
+      header_bg_rgba: "#24292b",
+      menu_bg_rgba: "rgba(36,41,43,0.98)",
+      fab_bg: "#a64b2a",
+      text_main: "#24292b",
+      text_secondary: "#6f675c"
+    },
+    // Surpresa 3: nórdico — cinza-azulado com verde-sálvia e vidro suave.
+    nordico: {
+      bg_color: "#eef2f5",
+      bg_blur_px: 0,
+      bg_image_url: "",
+      overlay_color: "rgba(255,255,255,0)",
+      card_bg_rgba: "rgba(255,255,255,0.88)",
+      card_border_rgba: "rgba(47,59,71,0.10)",
+      card_blur_px: 8,
+      header_bg_rgba: "#2f3b47",
+      menu_bg_rgba: "rgba(47,59,71,0.98)",
+      fab_bg: "#4f7464",
+      text_main: "#1e2a33",
+      text_secondary: "#65737e"
     }
   };
+
+  // Perfil escolhido na galeria. Enquanto o utilizador não mexer nos ajustes
+  // avançados, "Aplicar" grava o perfil completo (fundo, cartões, bordas…) e
+  // não só as cores que os campos avançados conseguem representar.
+  let selectedPreset = null;
+
+  // Ao abrir o modal, assinala o perfil que corresponde ao tema atual.
+  function markActivePreset(s) {
+    const match = Object.keys(PRESETS).find(
+      (k) =>
+        PRESETS[k].fab_bg.toLowerCase() === String(s.fab_bg || "").toLowerCase() &&
+        PRESETS[k].bg_color.toLowerCase() === String(s.bg_color || "").toLowerCase(),
+    );
+    outlet.querySelectorAll(".btn-profile").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.preset === match);
+    });
+  }
 
   function selectProfile(name) {
     const p = PRESETS[name];
     if (!p) return;
     
+    selectedPreset = name;
+
     // Marcar botão ativo
     document.querySelectorAll(".btn-profile").forEach(btn => {
       btn.classList.toggle("active", btn.dataset.preset === name);
     });
 
     // Update inputs (silently)
-    if (inputs.bgColor) inputs.bgColor.value = "#ffffff";
+    if (inputs.bgColor) inputs.bgColor.value = p.bg_color;
+    if (inputs.cardBgColor && /^#[0-9a-f]{6}$/i.test(p.card_bg_rgba))
+      inputs.cardBgColor.value = p.card_bg_rgba;
     if (inputs.bgUrl) inputs.bgUrl.value = "";
     if (inputs.overlayCol) inputs.overlayCol.value = "#ffffff";
     if (inputs.overlayOp) inputs.overlayOp.value = 0;
@@ -4989,6 +5127,7 @@ Sê direto, empático mas rigoroso. Usa negrito para destacar valores ou pontos 
   // Live Preview & Input Logic (Avançados)
   Object.values(inputs).forEach((el) => {
     el?.addEventListener("input", () => {
+      selectedPreset = null; // ajuste manual: passa a valer o que está nos campos
       const s = getSettingsFromInputs();
       syncPreview(s);
       
@@ -5008,8 +5147,11 @@ Sê direto, empático mas rigoroso. Usa negrito para destacar valores ou pontos 
       overlay.classList.remove("hidden");
       overlay.removeAttribute("aria-hidden");
       try {
+        selectedPreset = null;
         loadThemeToInputs();
-        syncPreview(getSettingsFromInputs());
+        const current = { ...DEFAULT_THEME, ...JSON.parse(localStorage.getItem("wb:visuals") || "{}") };
+        markActivePreset(current);
+        syncPreview(current);
       } catch (e) {
         console.warn("Theme modal init warning:", e);
       }
@@ -5018,7 +5160,9 @@ Sê direto, empático mas rigoroso. Usa negrito para destacar valores ou pontos 
 
   function closeThemeModal(shouldApply = false) {
     if (shouldApply) {
-      const s = getSettingsFromInputs();
+      const s = selectedPreset
+        ? { ...DEFAULT_THEME, ...PRESETS[selectedPreset] }
+        : getSettingsFromInputs();
       if (!s.card_bg_rgba && inputs.cardBgText)
         s.card_bg_rgba = inputs.cardBgText.value;
       
